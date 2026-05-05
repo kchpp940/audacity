@@ -274,15 +274,14 @@ macro(audacity_library NAME SOURCES IMPORT_TARGETS ADDITIONAL_DEFINES ADDITIONAL
     if(WXPLATFORM_DEFS)
         target_compile_definitions(${au3_target_name} PUBLIC ${WXPLATFORM_DEFS})
     endif()
-    
+
     # Disable warnings for AU3 code
     target_no_warning(${au3_target_name} -w)
 
-    # Note: AU3 tests are disabled for now as Catch2 is not set up in AU4
-    # TODO: Add Catch2 support and enable tests
-    # if(MUSE_ENABLE_UNIT_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
-    #     add_subdirectory(tests)
-    # endif()
+    # Enable unit tests if configured
+    if(MUSE_ENABLE_UNIT_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+        add_subdirectory(tests)
+    endif()
 endmacro()
 
 
