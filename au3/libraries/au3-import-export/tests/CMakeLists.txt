@@ -8,6 +8,7 @@ add_unit_test(
       au3-import-export
    SOURCES
       GetAcidizerTagsTests.cpp
+      ExportCoordinatorTests.cpp
    LIBRARIES
       au3-import-export
 )

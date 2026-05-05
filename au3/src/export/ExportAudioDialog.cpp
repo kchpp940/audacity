@@ -24,7 +24,12 @@
 #include "Prefs.h"
 #include "ViewInfo.h"
 #include "Project.h"
-#include "SelectionState.h"
+
+#include "ExportCoordinatorTypes.h"
+#include "ExportTimeRangeCalculator.h"
+#include "ExportSettingsGenerator.h"
+#include "ExportTaskAssembler.h"
+#include "ExportFileProcessor.h"
 
 #include <wx/log.h>
 #include <wx/checkbox.h>
@@ -457,6 +462,8 @@ void ExportAudioDialog::OnFileNamePrefixChange(wxCommandEvent&)
 
 void ExportAudioDialog::OnEditMetadata(wxCommandEvent& event)
 {
+    using namespace ExportCoordinator;
+
     if (mRangeSplit->GetValue()) {
         UpdateExportSettings();
 
@@ -465,7 +472,9 @@ void ExportAudioDialog::OnEditMetadata(wxCommandEvent& event)
         tags.reserve(mExportSettings.size());
         names.reserve(mExportSettings.size());
         for (auto& spec : mExportSettings) {
-            tags.push_back(&spec.tags);
+            if (spec.tags) {
+                tags.push_back(&*spec.tags);
+            }
             names.push_back(spec.filename.GetFullName());
         }
         TagsEditorDialog dialog(this, XO("Edit Metadata Tags"), tags, names, true, true);
@@ -558,77 +567,41 @@ void ExportAudioDialog::OnExport(wxCommandEvent& event)
             }
         }
 
-        ExportTaskBuilder builder;
-        builder.SetFileName(filename)
-        .SetPlugin(selectedPlugin, selectedFormat)
-        .SetParameters(*parameters)
-        .SetSampleRate(mExportOptionsPanel->GetSampleRate());
+        using namespace ExportCoordinator;
 
-        const auto& viewInfo = ViewInfo::Get(mProject);
+        const auto rangeMode = mRangeSelection->GetValue()
+            ? ExportRangeMode::Selection
+            : ExportRangeMode::EntireProject;
 
-        const auto selectedOnly = mRangeSelection->GetValue();
+        const auto timeRange = ExportTimeRangeCalculator::CalculateSingleFileRange(
+            mProject, rangeMode, mSkipSilenceAtBeginning->GetValue());
 
-        auto t0 = selectedOnly
-                  ? std::max(.0, viewInfo.selectedRegion.t0())
-                  : .0;
-
-        auto t1 = selectedOnly
-                  ? std::min(TrackList::Get(mProject).GetEndTime(), viewInfo.selectedRegion.t1())
-                  : TrackList::Get(mProject).GetEndTime();
-
-        auto exportedTracks = ExportUtils::FindExportWaveTracks(TrackList::Get(mProject), selectedOnly);
+        auto exportedTracks = ExportUtils::FindExportWaveTracks(
+            TrackList::Get(mProject), timeRange.selectedOnly);
         if (exportedTracks.empty()) {
             ShowExportErrorDialog(
-                selectedOnly ? XO("All selected audio is muted.") : XO("All audio is muted."), //":576"
+                timeRange.selectedOnly ? XO("All selected audio is muted.") : XO("All audio is muted."),
                 XO("Warning"),
                 false);
             return;
         }
 
-        if (mSkipSilenceAtBeginning->GetValue()) {
-            t0 = std::max(t0, exportedTracks.min(&Track::GetStartTime));
-        }
+        ExportFormatConfig formatConfig;
+        formatConfig.plugin = selectedPlugin;
+        formatConfig.formatIndex = selectedFormat;
+        formatConfig.parameters = *parameters;
+        formatConfig.sampleRate = mExportOptionsPanel->GetSampleRate();
+        formatConfig.channels = mExportOptionsPanel->GetChannels();
+        formatConfig.mixerSpec = mExportOptionsPanel->GetMixerSpec();
+        formatConfig.outputPath = path;
+        formatConfig.baseName = mExportOptionsPanel->GetFullName();
 
-        builder.SetRange(t0, t1, selectedOnly);
-
-        std::unique_ptr<MixerOptions::Downmix> tempMixerSpec;
-        const auto channels = mExportOptionsPanel->GetChannels();
-        if (channels == 0) {
-            //Figure out the final channel mapping: mixer dialog shows
-            //all tracks regardless of their mute/solo state, but
-            //muted channels should not be present in exported file -
-            //apply channel mask to exclude them
-            auto tracks = TrackList::Get(mProject).Any<WaveTrack>();
-            std::vector<bool> channelMask(
-                tracks.sum([](const auto track) { return track->NChannels(); }),
-                false);
-            unsigned trackIndex = 0;
-            for (const auto track : tracks) {
-                if (track->GetSolo()) {
-                    channelMask.assign(channelMask.size(), false);
-                    for (unsigned i = 0; i < track->NChannels(); ++i) {
-                        channelMask[trackIndex++] = true;
-                    }
-                    break;
-                }
-                if (!track->GetMute() && (!selectedOnly || track->GetSelected())) {
-                    for (unsigned i = 0; i < track->NChannels(); ++i) {
-                        channelMask[trackIndex++] = true;
-                    }
-                } else {
-                    trackIndex += track->NChannels();
-                }
-            }
-
-            tempMixerSpec = std::make_unique<MixerOptions::Downmix>(*mExportOptionsPanel->GetMixerSpec(), channelMask);
-            builder.SetMixerSpec(tempMixerSpec.get());
-        } else {
-            builder.SetNumChannels(channels);
-        }
+        auto task = ExportTaskAssembler::BuildSingleFileTask(
+            mProject, formatConfig, timeRange);
 
         ExportProgressUI::ExceptionWrappedCall([&]
         {
-            result = ExportProgressUI::Show(builder.Build(mProject));
+            result = ExportProgressUI::Show(std::move(task));
         });
     }
 
@@ -659,6 +632,8 @@ void ExportAudioDialog::OnFormatChange(wxCommandEvent& event)
 
 void ExportAudioDialog::UpdateExportSettings()
 {
+    using namespace ExportCoordinator;
+
     if (!mExportSettingsDirty) {
         return;
     }
@@ -671,203 +646,53 @@ void ExportAudioDialog::UpdateExportSettings()
     const auto selectedFormat = mExportOptionsPanel->GetFormat();
 
     if (mRangeSplit->GetValue()) {
-        const auto byName = mSplitUseName->GetValue() || mSplitUseNumAndName->GetValue();
-        const auto addNumber = mSplitUseNumAndName->GetValue();
-        const auto prefix = mSplitFileNamePrefix->GetValue();
+        ExportFormatConfig formatConfig;
+        formatConfig.plugin = selectedPlugin;
+        formatConfig.formatIndex = selectedFormat;
+        formatConfig.sampleRate = mExportOptionsPanel->GetSampleRate();
+        formatConfig.channels = mExportOptionsPanel->GetChannels();
+        formatConfig.outputPath = mExportOptionsPanel->GetPath();
+        formatConfig.baseName = mExportOptionsPanel->GetFullName();
+
+        MultipleFilesExportConfig multiConfig;
 
         if (mSplitByLabels->GetValue()) {
-            UpdateLabelExportSettings(*selectedPlugin, selectedFormat, byName, addNumber, prefix);
+            multiConfig.splitMode = SplitMode::ByLabels;
+            multiConfig.includeAudioBeforeFirstLabel = mIncludeAudioBeforeFirstLabel->GetValue();
         } else if (mSplitByTracks->GetValue()) {
-            UpdateTrackExportSettings(*selectedPlugin, selectedFormat, byName, addNumber, prefix);
+            multiConfig.splitMode = SplitMode::ByTracks;
+            multiConfig.skipSilenceAtBeginning = mSkipSilenceAtBeginning->GetValue();
         }
 
+        if (mSplitUseNumAndPrefix->GetValue()) {
+            multiConfig.namingPolicy = NamingPolicy::NumberAfterPrefix;
+            multiConfig.fileNamePrefix = mSplitFileNamePrefix->GetValue();
+        } else if (mSplitUseNumAndName->GetValue()) {
+            multiConfig.namingPolicy = NamingPolicy::NumberBeforeName;
+        } else {
+            multiConfig.namingPolicy = NamingPolicy::UseName;
+        }
+
+        multiConfig.overwriteExisting = mOverwriteExisting->GetValue();
+
+        std::vector<ExportFileSettings> newSettings;
+
+        if (mSplitByLabels->GetValue()) {
+            auto& tracks = TrackList::Get(mProject);
+            auto labelTracks = tracks.Any<const LabelTrack>();
+            if (!labelTracks.empty()) {
+                const LabelTrack* labelTrack = *labelTracks.begin();
+                newSettings = ExportSettingsGenerator::GenerateLabelExportSettings(
+                    mProject, *labelTrack, formatConfig, multiConfig);
+            }
+        } else if (mSplitByTracks->GetValue()) {
+            newSettings = ExportSettingsGenerator::GenerateTrackExportSettings(
+                mProject, formatConfig, multiConfig);
+        }
+
+        mExportSettings = std::move(newSettings);
         mExportSettingsDirty = false;
     }
-}
-
-void ExportAudioDialog::UpdateLabelExportSettings(const ExportPlugin& plugin, int formatIndex, bool byName, bool addNumber,
-                                                  const wxString& prefix)
-{
-    const auto& tracks = TrackList::Get(mProject);
-    const auto& labels = (*tracks.Any<const LabelTrack>().begin());
-    const auto numLabels = labels->GetNumLabels();
-
-    auto numFiles = numLabels;
-    auto fileIndex = 0;       // counter for files done
-    std::vector<ExportSetting> exportSettings; // dynamic array for settings.
-    exportSettings.reserve(numFiles); // Allocate some guessed space to use.
-
-    // Account for exporting before first label
-    if (mIncludeAudioBeforeFirstLabel->GetValue()) {
-        fileIndex = -1;
-        numFiles++;
-    }
-
-    const auto formatInfo = plugin.GetFormatInfo(formatIndex);
-
-    FilePaths otherNames; // keep track of file names we will use, so we
-    // don't duplicate them
-    ExportSetting setting;  // the current batch of settings
-    setting.filename.SetPath(mExportOptionsPanel->GetPath());
-    setting.channels = mExportOptionsPanel->GetChannels();
-    setting.filename.SetFullName(mExportOptionsPanel->GetFullName());
-
-    wxString name;   // used to hold file name whilst we mess with it
-    wxString title;  // un-messed-with title of file for tagging with
-
-    const LabelStruct* info = NULL;
-    /* Examine all labels a first time, sort out all data but don't do any
-     * exporting yet (so this run is quick but interactive) */
-    while (fileIndex < numLabels) {
-        // Get file name and starting time
-        if (fileIndex < 0) {
-            // create wxFileName for output file
-            name = setting.filename.GetName();
-            setting.t0 = 0.0;
-        } else {
-            info = labels->GetLabel(fileIndex);
-            name = (info->title);
-            setting.t0 = info->selectedRegion.t0();
-        }
-
-        // Figure out the ending time
-        if (info && !info->selectedRegion.isPoint()) {
-            setting.t1 = info->selectedRegion.t1();
-        } else if (fileIndex < numLabels - 1) {
-            // Use start of next label as end
-            const LabelStruct* info1 = labels->GetLabel(fileIndex + 1);
-            setting.t1 = info1->selectedRegion.t0();
-        } else {
-            setting.t1 = tracks.GetEndTime();
-        }
-
-        if (name.empty()) {
-            name = _("untitled");
-        }
-
-        // store title of label to use in tags
-        title = name;
-
-        // Numbering files...
-        if (!byName) {
-            name.Printf(wxT("%s-%02d"), prefix, fileIndex + 1);
-        } else if (addNumber) {
-            // Following discussion with GA, always have 2 digits
-            // for easy file-name sorting (on Windows)
-            name.Prepend(wxString::Format(wxT("%02d-"), fileIndex + 1));
-        }
-        Internat::SanitiseFilename(name, wxT("_"));
-
-        setting.filename.SetName(name);
-        {
-            // FIXME: TRAP_ERR User could have given an illegal filename prefix.
-            // in that case we should tell them, not fail silently.
-            wxASSERT(setting.filename.IsOk());  // burp if file name is broke
-
-            // Make sure the (final) file name is unique within the set of exports
-            FileNames::MakeNameUnique(otherNames, setting.filename);
-
-            /* do the metadata for this file */
-            // copy project metadata to start with
-            if (exportSettings.empty()) {
-                setting.tags = Tags::Get(mProject);
-                setting.tags.LoadDefaults();
-            } else {
-                setting.tags = exportSettings.back().tags;
-            }
-            // over-ride with values
-            setting.tags.SetTag(TAG_TITLE, title);
-            setting.tags.SetTag(TAG_TRACK, fileIndex + 1);
-        }
-
-        /* add the settings to the array of settings to be used for export */
-        exportSettings.push_back(setting);
-
-        fileIndex++; // next label, count up one
-    }
-    std::swap(mExportSettings, exportSettings);
-}
-
-void ExportAudioDialog::UpdateTrackExportSettings(const ExportPlugin& plugin, int formatIndex, bool byName, bool addNumber,
-                                                  const wxString& prefix)
-{
-    auto& tracks = TrackList::Get(mProject);
-
-    bool anySolo = !((tracks.Any<const WaveTrack>() + &WaveTrack::GetSolo).empty());
-
-    auto waveTracks = tracks.Any<WaveTrack>()
-                      - (anySolo ? &WaveTrack::GetNotSolo : &WaveTrack::GetMute);
-
-    const auto numWaveTracks = waveTracks.size();
-
-    auto fileIndex = 0;    // track counter
-    FilePaths otherNames;
-    auto formatInfo = plugin.GetFormatInfo(formatIndex);
-    std::vector<ExportSetting> exportSettings; // dynamic array we will use to store the
-    // settings needed to do the exports with in
-    exportSettings.reserve(numWaveTracks);  // Allocate some guessed space to use.
-    ExportSetting setting;  // the current batch of settings
-    setting.filename.SetPath(mExportOptionsPanel->GetPath());
-    setting.filename.SetExt(wxFileName { mExportOptionsPanel->GetFullName() }.GetExt());
-
-    wxString name;   // used to hold file name whilst we mess with it
-    wxString title;  // un-messed-with title of file for tagging with
-
-    const auto skipSilenceAtBeginning = mSkipSilenceAtBeginning->GetValue();
-
-    /* Examine all tracks in turn, collecting export information */
-    for (auto tr : waveTracks) {
-        // Get the times for the track
-        setting.t0 = skipSilenceAtBeginning ? tr->GetStartTime() : 0;
-        setting.t1 = tr->GetEndTime();
-
-        setting.channels = mExportOptionsPanel->GetChannels();
-        // Get name and title
-        title = tr->GetName();
-        if (title.empty()) {
-            title = _("untitled");
-        }
-
-        if (byName) {
-            name = title;
-            if (addNumber) {
-                name.Prepend(
-                    wxString::Format(wxT("%02d-"), fileIndex + 1));
-            }
-        } else {
-            name = (wxString::Format(wxT("%s-%02d"), prefix, fileIndex + 1));
-        }
-
-        Internat::SanitiseFilename(name, wxT("_"));
-        // store sanitised and user checked name in object
-        setting.filename.SetName(name);
-
-        // FIXME: TRAP_ERR User could have given an illegal track name.
-        // in that case we should tell them, not fail silently.
-        wxASSERT(setting.filename.IsOk());   // burp if file name is broke
-
-        // Make sure the (final) file name is unique within the set of exports
-        FileNames::MakeNameUnique(otherNames, setting.filename);
-
-        /* do the metadata for this file */
-        // copy project metadata to start with
-
-        if (exportSettings.empty()) {
-            setting.tags = Tags::Get(mProject);
-            setting.tags.LoadDefaults();
-        } else {
-            setting.tags = exportSettings.back().tags;
-        }
-
-        // over-ride with values
-        setting.tags.SetTag(TAG_TITLE, title);
-        setting.tags.SetTag(TAG_TRACK, fileIndex + 1);
-
-        exportSettings.push_back(setting);
-
-        fileIndex++; // next track, count up one
-    }
-    std::swap(mExportSettings, exportSettings);
 }
 
 ExportResult ExportAudioDialog::DoExportSplitByLabels(const ExportPlugin& plugin,
@@ -875,19 +700,22 @@ ExportResult ExportAudioDialog::DoExportSplitByLabels(const ExportPlugin& plugin
                                                       const ExportProcessor::Parameters& parameters,
                                                       FilePaths& exporterFiles)
 {
-    auto ok = ExportResult::Success;  // did it work?
-    /* Go round again and do the exporting (so this run is slow but
-     * non-interactive) */
+    using namespace ExportCoordinator;
+
+    auto ok = ExportResult::Success;
     for (auto& activeSetting : mExportSettings) {
-        /* get the settings to use for the export from the array */
-        // Bug 1440 fix.
         if (activeSetting.filename.GetName().empty()) {
             continue;
         }
 
-        // Export it
+        const Tags* tagsPtr = activeSetting.tags ? &*activeSetting.tags : nullptr;
+        if (tagsPtr == nullptr) {
+            continue;
+        }
+
         ok = DoExport(plugin, formatIndex, parameters, activeSetting.filename, activeSetting.channels,
-                      activeSetting.t0, activeSetting.t1, false, activeSetting.tags, exporterFiles);
+                      activeSetting.timeRange.t0, activeSetting.timeRange.t1,
+                      activeSetting.timeRange.selectedOnly, *tagsPtr, exporterFiles);
 
         if (ok == ExportResult::Stopped) {
             AudacityMessageDialog dlgMessage(
@@ -896,7 +724,6 @@ ExportResult ExportAudioDialog::DoExportSplitByLabels(const ExportPlugin& plugin
                 XO("Export"),
                 wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
             if (dlgMessage.ShowModal() != wxID_YES) {
-                // User decided not to continue - bail out!
                 break;
             }
         } else if (ok != ExportResult::Success) {
@@ -912,41 +739,40 @@ ExportResult ExportAudioDialog::DoExportSplitByTracks(const ExportPlugin& plugin
                                                       const ExportProcessor::Parameters& parameters,
                                                       FilePaths& exporterFiles)
 {
+    using namespace ExportCoordinator;
+
     auto& tracks = TrackList::Get(mProject);
+    auto waveTracks = ExportSettingsGenerator::GetTracksForSplitByTracksExport(tracks);
 
-    bool anySolo
-        =!((tracks.Any<const WaveTrack>() + &WaveTrack::GetSolo).empty());
-
-    auto waveTracks = tracks.Any<WaveTrack>()
-                      - (anySolo ? &WaveTrack::GetNotSolo : &WaveTrack::GetMute);
-
-    auto& selectionState = SelectionState::Get(mProject);
-
-    /* Remember which tracks were selected, and set them to deselected */
-    SelectionStateChanger changer{ selectionState, tracks };
-    for (auto tr : tracks.Selected<WaveTrack>()) {
-        tr->SetSelected(false);
-    }
+    ExportTaskAssembler::TrackSelectionScope scope(tracks);
 
     auto ok = ExportResult::Success;
 
     int count = 0;
     for (auto tr : waveTracks) {
         wxLogDebug("Get setting %i", count);
-        /* get the settings to use for the export from the array */
+        if (count >= static_cast<int>(mExportSettings.size())) {
+            break;
+        }
+
         auto& activeSetting = mExportSettings[count];
         if (activeSetting.filename.GetName().empty()) {
             count++;
             continue;
         }
 
-        /* Select the track */
-        SelectionStateChanger changer2{ selectionState, tracks };
-        tr->SetSelected(true);
+        const Tags* tagsPtr = activeSetting.tags ? &*activeSetting.tags : nullptr;
+        if (tagsPtr == nullptr) {
+            count++;
+            continue;
+        }
 
-        // Export the data. "channels" are per track.
+        scope.Restore();
+        scope.SelectTrack(tr);
+
         ok = DoExport(plugin, formatIndex, parameters, activeSetting.filename, activeSetting.channels,
-                      activeSetting.t0, activeSetting.t1, true, activeSetting.tags, exporterFiles);
+                      activeSetting.timeRange.t0, activeSetting.timeRange.t1,
+                      activeSetting.timeRange.selectedOnly, *tagsPtr, exporterFiles);
 
         if (ok == ExportResult::Stopped) {
             AudacityMessageDialog dlgMessage(
@@ -955,13 +781,11 @@ ExportResult ExportAudioDialog::DoExportSplitByTracks(const ExportPlugin& plugin
                 XO("Export"),
                 wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
             if (dlgMessage.ShowModal() != wxID_YES) {
-                // User decided not to continue - bail out!
                 break;
             }
         } else if (ok != ExportResult::Success) {
             break;
         }
-        // increment export counter
         count++;
     }
 
@@ -977,9 +801,9 @@ ExportResult ExportAudioDialog::DoExport(const ExportPlugin& plugin,
                                          const Tags& tags,
                                          FilePaths& exportedFiles)
 {
-    wxFileName name;
+    using namespace ExportCoordinator;
 
-    wxLogDebug(wxT("Doing multiple Export: File name \"%s\""), (filename.GetFullName()));
+    wxLogDebug(wxT("Doing multiple Export: File name \"%s\""), (filename.GetFullPath()));
     wxLogDebug(wxT("Channels: %i, Start: %lf, End: %lf "), channels, t0, t1);
     if (selectedOnly) {
         wxLogDebug(wxT("Selected Region Only"));
@@ -987,66 +811,39 @@ ExportResult ExportAudioDialog::DoExport(const ExportPlugin& plugin,
         wxLogDebug(wxT("Whole Project"));
     }
 
-    wxFileName backup;
-    if (mOverwriteExisting->GetValue()) {
-        name = filename;
-        backup.Assign(name);
+    auto prepResult = ExportFileProcessor::PrepareFileForExport(
+        filename, mOverwriteExisting->GetValue());
 
-        int suffix = 0;
-        do {
-            backup.SetName(name.GetName()
-                           + wxString::Format(wxT("%d"), suffix));
-            ++suffix;
-        }while (backup.FileExists());
-        ::wxRenameFile(filename.GetFullPath(), backup.GetFullPath());
-    } else {
-        name = filename;
-        int i = 2;
-        wxString base(name.GetName());
-        while (name.FileExists()) {
-            name.SetName(wxString::Format(wxT("%s-%d"), base, i++));
-        }
+    if (!prepResult.prepared) {
+        return ExportResult::Error;
     }
 
-    bool success{ false };
-    const wxString fullPath{ name.GetFullPath() };
+    ExportFormatConfig formatConfig;
+    formatConfig.plugin = &plugin;
+    formatConfig.formatIndex = formatIndex;
+    formatConfig.parameters = parameters;
+    formatConfig.sampleRate = mExportOptionsPanel->GetSampleRate();
+    formatConfig.channels = channels;
+    formatConfig.mixerSpec = nullptr;
+    formatConfig.outputPath = prepResult.targetFile.GetPath();
+    formatConfig.baseName = prepResult.targetFile.GetFullName();
 
-    auto cleanup = finally([&] {
-        if (backup.IsOk()) {
-            if (success) {
-                // Remove backup
-                ::wxRemoveFile(backup.GetFullPath());
-            } else {
-                // Restore original
-                ::wxRemoveFile(fullPath);
-                ::wxRenameFile(backup.GetFullPath(), fullPath);
-            }
-        } else {
-            if (!success) {
-                // Remove any new, and only partially written, file.
-                ::wxRemoveFile(fullPath);
-            }
-        }
-    });
+    ExportTimeRange timeRange;
+    timeRange.t0 = t0;
+    timeRange.t1 = t1;
+    timeRange.selectedOnly = selectedOnly;
 
-    auto result = ExportResult::Error;
-    ExportProgressUI::ExceptionWrappedCall([&]
-    {
-        result = ExportProgressUI::Show(ExportTaskBuilder {}.SetPlugin(&plugin, formatIndex)
-                                        .SetParameters(parameters)
-                                        .SetRange(t0, t1, selectedOnly)
-                                        .SetTags(&tags)
-                                        .SetNumChannels(channels)
-                                        .SetFileName(fullPath)
-                                        .SetSampleRate(mExportOptionsPanel->GetSampleRate())
-                                        .Build(mProject));
-    });
+    auto exportTask = [&]() -> ExportResult {
+        auto result = ExportResult::Error;
+        ExportProgressUI::ExceptionWrappedCall([&]
+        {
+            auto task = ExportTaskAssembler::BuildSingleFileTask(
+                mProject, formatConfig, timeRange, &tags);
+            result = ExportProgressUI::Show(std::move(task));
+        });
+        return result;
+    };
 
-    success = result == ExportResult::Success || result == ExportResult::Stopped;
-
-    if (success) {
-        exportedFiles.push_back(fullPath);
-    }
-
-    return result;
+    return ExportFileProcessor::ExecuteExportWithFileGuard(
+        prepResult, exportTask, exportedFiles);
 }

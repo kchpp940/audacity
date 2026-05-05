@@ -7,6 +7,9 @@ set( TARGET au3-import-export )
 set( SOURCES
    Export.cpp
    Export.h
+   ExportCoordinatorTypes.h
+   ExportFileProcessor.cpp
+   ExportFileProcessor.h
    ExportOptionsEditor.cpp
    ExportOptionsEditor.h
    ExportPlugin.cpp
@@ -17,6 +20,12 @@ set( SOURCES
    ExportPluginRegistry.h
    ExportProgressUI.cpp
    ExportProgressUI.h
+   ExportSettingsGenerator.cpp
+   ExportSettingsGenerator.h
+   ExportTaskAssembler.cpp
+   ExportTaskAssembler.h
+   ExportTimeRangeCalculator.cpp
+   ExportTimeRangeCalculator.h
    ExportTypes.h
    ExportUtils.cpp
    ExportUtils.h
