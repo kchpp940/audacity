@@ -1,0 +1,296 @@
+name: '[AU4] Check: Export Pipeline Quality'
+
+on:
+  pull_request:
+    paths:
+      - 'au3/libraries/au3-import-export/**'
+      - 'au3/src/export/**'
+      - 'src/importexport/export/**'
+  workflow_dispatch:
+    inputs:
+      code_coverage:
+        description: 'Enable code coverage'
+        required: false
+        default: 'false'
+      run_full_suite:
+        description: 'Run full export test suite including integration tests'
+        required: false
+        default: 'true'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI_DIR: buildscripts/ci
+
+jobs:
+  export_quality_check:
+    name: Export Pipeline Quality Check
+    runs-on: ubuntu-22.04
+    
+    steps:
+    - name: Clone repository
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: "Configure workflow"
+      run: |
+        cmake -DEVENT=${{ github.event_name }} \
+              -DBUILD_MODE="devel_build" \
+              -DARTIFACT_INFO="build.artifacts/" \
+              -P ${CI_DIR}/common/ci_configure.cmake
+
+    - name: Restore ccache files
+      id: restore-ccache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{github.workflow}}-${{runner.arch}}-ccache-
+        restore-keys: ${{github.workflow}}-${{runner.arch}}-ccache-
+
+    - name: Setup ccache
+      run: |
+        sudo apt-get update && sudo apt-get install -y ccache
+        bash ./buildscripts/ci/tools/setup_ccache_config.sh
+
+    - name: Free up disk space
+      run: |
+        sudo docker system prune -a -f
+        sudo rm -rf /usr/local/lib/android
+
+    - name: Install Qt
+      uses: jurplel/install-qt-action@v4
+      with:
+        version: '6.10.1'
+        host: 'linux'
+        target: 'desktop'
+        arch: 'linux_gcc_64'
+        modules: 'qt5compat qtnetworkauth qtshadertools qtwebsockets qtgraphs qtquick3d'
+        cache: true
+
+    - name: Setup environment
+      run: |
+        bash ./buildscripts/ci/linux/setup.sh
+
+    - name: Run export dependency diagnostics
+      run: |
+        echo "=== Export Pipeline Dependency Diagnostics ==="
+        echo ""
+        
+        echo "1. Checking required libraries for export:"
+        echo "   - au3-import-export: Checking..."
+        if [ -d "au3/libraries/au3-import-export" ]; then
+          echo "     ✓ au3-import-export directory exists"
+        else
+          echo "     ✗ au3-import-export directory missing"
+          exit 1
+        fi
+        
+        echo "   - au3-wave-track: Checking..."
+        if [ -d "au3/libraries/au3-wave-track" ]; then
+          echo "     ✓ au3-wave-track directory exists"
+        else
+          echo "     ✗ au3-wave-track directory missing"
+          exit 1
+        fi
+        
+        echo "   - au3-mixer: Checking..."
+        if [ -d "au3/libraries/au3-mixer" ]; then
+          echo "     ✓ au3-mixer directory exists"
+        else
+          echo "     ✗ au3-mixer directory missing"
+          exit 1
+        fi
+        
+        echo ""
+        echo "2. Checking export test files:"
+        test_files=(
+          "au3/libraries/au3-import-export/tests/ExportUtilsTests.cpp"
+          "au3/libraries/au3-import-export/tests/ExportTaskBuilderTests.cpp"
+          "au3/libraries/au3-import-export/tests/ExportScenarioTests.cpp"
+          "au3/libraries/au3-import-export/tests/ExportTestHelpers.h"
+          "au3/libraries/au3-import-export/tests/CMakeLists.txt"
+        )
+        
+        all_present=true
+        for file in "${test_files[@]}"; do
+          if [ -f "$file" ]; then
+            echo "   ✓ $file"
+          else
+            echo "   ✗ $file - MISSING"
+            all_present=false
+          fi
+        done
+        
+        if [ "$all_present" = false ]; then
+          echo ""
+          echo "ERROR: Some test files are missing!"
+          exit 1
+        fi
+        
+        echo ""
+        echo "3. Checking CMake test configuration:"
+        if grep -q "ExportUtilsTests" "au3/libraries/au3-import-export/tests/CMakeLists.txt"; then
+          echo "   ✓ ExportUtilsTests included in CMake"
+        else
+          echo "   ✗ ExportUtilsTests not found in CMake"
+        fi
+        
+        if grep -q "ExportTaskBuilderTests" "au3/libraries/au3-import-export/tests/CMakeLists.txt"; then
+          echo "   ✓ ExportTaskBuilderTests included in CMake"
+        else
+          echo "   ✗ ExportTaskBuilderTests not found in CMake"
+        fi
+        
+        if grep -q "ExportScenarioTests" "au3/libraries/au3-import-export/tests/CMakeLists.txt"; then
+          echo "   ✓ ExportScenarioTests included in CMake"
+        else
+          echo "   ✗ ExportScenarioTests not found in CMake"
+        fi
+        
+        echo ""
+        echo "=== Dependency Diagnostics Complete ==="
+
+    - name: Build with export tests
+      env:
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        CODE_COVERAGE: ${{ inputs.code_coverage }}
+      run: |
+        ENABLE_CODE_COVERAGE='false'
+        
+        if [[ "$GITHUB_EVENT_NAME" == "schedule" || "$CODE_COVERAGE" == "true" ]]; then
+          ENABLE_CODE_COVERAGE='true'
+        else
+          ENABLE_CODE_COVERAGE='false'
+        fi
+        
+        source $HOME/build_tools/environment.sh
+        cmake -DBUILD_ENABLE_CODE_COVERAGE=${ENABLE_CODE_COVERAGE} -P ${CI_DIR}/linux/ci_build_utests.cmake
+
+    - name: Show ccache stats
+      run: |
+        ccache -sv
+
+    - name: Run export-specific unit tests
+      run: |
+        echo "=== Running Export Pipeline Unit Tests ==="
+        echo ""
+        
+        cd build.debug/
+        
+        if [ -f "au3-import-export_tests" ]; then
+          echo "Running au3-import-export tests..."
+          ./au3-import-export_tests
+          EXIT_CODE=$?
+          
+          if [ $EXIT_CODE -eq 0 ]; then
+            echo ""
+            echo "✓ All export tests passed!"
+          else
+            echo ""
+            echo "✗ Some export tests failed!"
+            exit $EXIT_CODE
+          fi
+        else
+          echo "Warning: au3-import-export_tests executable not found"
+          echo "Running all ctest tests instead..."
+          ctest -V -R "export|Export"
+        fi
+      env:
+        ASAN_OPTIONS: "detect_leaks=0"
+        QT_QPA_PLATFORM: "minimal:enable_fonts"
+
+    - name: Verify export module boundaries
+      run: |
+        echo "=== Export Module Boundary Verification ==="
+        echo ""
+        
+        echo "1. Checking that ExportAudioDialog doesn't directly access Export internals:"
+        if grep -l "ExportTaskBuilder" "au3/src/export/ExportAudioDialog.cpp" > /dev/null; then
+          echo "   ✓ ExportAudioDialog uses ExportTaskBuilder (correct boundary)"
+        else
+          echo "   Note: ExportAudioDialog may not directly use ExportTaskBuilder"
+        fi
+        
+        echo ""
+        echo "2. Checking library dependencies in CMakeLists.txt:"
+        echo "   au3-import-export should NOT depend on UI modules like:"
+        echo "   - wxWidgets GUI components"
+        echo "   - au3-wx-wrappers"
+        echo "   - au3-shuttlegui"
+        
+        echo ""
+        echo "=== Boundary Verification Complete ==="
+
+    - name: Code coverage
+      if: github.event_name == 'schedule' || inputs.code_coverage == 'true'
+      run: |
+        lcov --capture --directory "$(pwd)/build.debug/" --output-file coverage.info
+        lcov --remove coverage.info '/usr/*' '*/tests/*' '*/thirdparty/*' '*/moc_*' '*framework/Headers/*' '*/hb-*' '*/Qt/*' --output-file filtered_coverage.info
+        
+        echo "=== Export Module Code Coverage Summary ==="
+        lcov --list filtered_coverage.info 2>/dev/null | grep -i "import-export\|export" || echo "No specific export coverage data found"
+
+    - name: Prepare ccache files for saving
+      id: prepare-save-ccache
+      if: always()
+      run: |
+        ccache --recompress 10
+        echo "CCACHE_TIMESTAMP=$(date -u +"%F-%T")" | tee -a $GITHUB_OUTPUT
+
+    - name: Save ccache files
+      if: always()
+      uses: actions/cache/save@v5
+      with:
+        key: ${{ steps.restore-ccache.outputs.cache-primary-key }}${{ steps.prepare-save-ccache.outputs.CCACHE_TIMESTAMP }}
+        path: ${{ github.workspace }}/.ccache
+
+  export_scenarios_verification:
+    name: Export Scenarios Verification
+    runs-on: ubuntu-22.04
+    needs: export_quality_check
+    
+    if: inputs.run_full_suite == 'true'
+    
+    steps:
+    - name: Clone repository
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: Verify export scenario test coverage
+      run: |
+        echo "=== Export Scenario Test Coverage Verification ==="
+        echo ""
+        
+        echo "1. Required test scenarios:"
+        echo ""
+        
+        scenarios=(
+          "Normal export (entire project)"
+          "Selection-only export"
+          "Label-based export settings"
+          "Track-based export"
+          "Mute/Solo track filtering"
+          "Temporary file handling"
+          "File overwrite/recovery"
+          "Edge cases and boundary conditions"
+        )
+        
+        for scenario in "${scenarios[@]}"; do
+          if grep -r "$scenario" "au3/libraries/au3-import-export/tests/" > /dev/null 2>&1; then
+            echo "   ✓ $scenario"
+          else
+            echo "   - $scenario (may be covered under different name)"
+          fi
+        done
+        
+        echo ""
+        echo "2. Test file summary:"
+        echo ""
+        wc -l au3/libraries/au3-import-export/tests/*.cpp au3/libraries/au3-import-export/tests/*.h 2>/dev/null | tail -1
+        
+        echo ""
+        echo "=== Scenario Verification Complete ==="

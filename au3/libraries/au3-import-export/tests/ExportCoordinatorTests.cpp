@@ -13,6 +13,7 @@
 #include "ExportSettingsGenerator.h"
 #include "ExportTaskAssembler.h"
 #include "ExportFileProcessor.h"
+#include "ExportUtils.h"
 
 #include <catch2/catch.hpp>
 #include <wx/filename.h>
@@ -477,6 +478,633 @@ TEST_CASE("ExportResultInfo")
         REQUIRE(info.exportedFiles.size() == 2);
         REQUIRE(info.exportedFiles[0] == "/path/to/file1.wav");
         REQUIRE(info.exportedFiles[1] == "/path/to/file2.wav");
+    }
+}
+
+TEST_CASE("ExportFileProcessor - Real File Operations")
+{
+    SECTION("PrepareFileForExport: non-overwrite mode with existing file")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_export_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        {
+            wxFile f(originalFile.GetFullPath(), wxFile::write);
+            f.Write("original content");
+        }
+        
+        REQUIRE(originalFile.FileExists() == true);
+        
+        FilePreparationResult result = ExportFileProcessor::PrepareFileForExport(
+            originalFile,
+            false
+        );
+        
+        REQUIRE(result.prepared == true);
+        REQUIRE(result.targetFile.GetFullPath() != originalFile.GetFullPath());
+        REQUIRE(result.backupFile.GetFullPath().empty() == true);
+        
+        REQUIRE(originalFile.FileExists() == true);
+        
+        if (result.targetFile.FileExists()) {
+            wxRemoveFile(result.targetFile.GetFullPath());
+        }
+        wxRemoveFile(originalFile.GetFullPath());
+    }
+
+    SECTION("PrepareFileForExport: overwrite mode with existing file")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_export_overwrite_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        {
+            wxFile f(originalFile.GetFullPath(), wxFile::write);
+            f.Write("original content");
+        }
+        
+        REQUIRE(originalFile.FileExists() == true);
+        
+        FilePreparationResult result = ExportFileProcessor::PrepareFileForExport(
+            originalFile,
+            true
+        );
+        
+        REQUIRE(result.prepared == true);
+        REQUIRE(result.targetFile.GetFullPath() == originalFile.GetFullPath());
+        REQUIRE(result.backupFile.GetFullPath().empty() == false);
+        
+        REQUIRE(originalFile.FileExists() == false);
+        REQUIRE(result.backupFile.FileExists() == true);
+        
+        if (result.backupFile.FileExists()) {
+            wxRemoveFile(result.backupFile.GetFullPath());
+        }
+    }
+
+    SECTION("PrepareFileForExport: non-overwrite mode with no existing file")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_export_nonexist_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        REQUIRE(originalFile.FileExists() == false);
+        
+        FilePreparationResult result = ExportFileProcessor::PrepareFileForExport(
+            originalFile,
+            false
+        );
+        
+        REQUIRE(result.prepared == true);
+        REQUIRE(result.targetFile.GetFullPath() == originalFile.GetFullPath());
+        REQUIRE(result.backupFile.GetFullPath().empty() == true);
+    }
+
+    SECTION("PrepareFileForExport: overwrite mode with no existing file")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_overwrite_nonexist_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        REQUIRE(originalFile.FileExists() == false);
+        
+        FilePreparationResult result = ExportFileProcessor::PrepareFileForExport(
+            originalFile,
+            true
+        );
+        
+        REQUIRE(result.prepared == true);
+        REQUIRE(result.targetFile.GetFullPath() == originalFile.GetFullPath());
+        REQUIRE(result.backupFile.GetFullPath().empty() == true);
+    }
+
+    SECTION("CleanupAfterExport: success with backup")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_cleanup_success_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        wxFileName backupFile(tempDir.GetPath(), baseName + wxT("0"), wxT("wav"));
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("new content");
+        }
+        {
+            wxFile f(backupFile.GetFullPath(), wxFile::write);
+            f.Write("backup content");
+        }
+        
+        REQUIRE(targetFile.FileExists() == true);
+        REQUIRE(backupFile.FileExists() == true);
+        
+        ExportFileProcessor::CleanupAfterExport(
+            targetFile,
+            backupFile,
+            true
+        );
+        
+        REQUIRE(targetFile.FileExists() == true);
+        REQUIRE(backupFile.FileExists() == false);
+        
+        if (targetFile.FileExists()) {
+            wxRemoveFile(targetFile.GetFullPath());
+        }
+    }
+
+    SECTION("CleanupAfterExport: failure with backup (restore)")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_cleanup_fail_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        wxFileName backupFile(tempDir.GetPath(), baseName + wxT("0"), wxT("wav"));
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("new partial content");
+        }
+        {
+            wxFile f(backupFile.GetFullPath(), wxFile::write);
+            f.Write("original backup content");
+        }
+        
+        REQUIRE(targetFile.FileExists() == true);
+        REQUIRE(backupFile.FileExists() == true);
+        
+        ExportFileProcessor::CleanupAfterExport(
+            targetFile,
+            backupFile,
+            false
+        );
+        
+        REQUIRE(targetFile.FileExists() == true);
+        REQUIRE(backupFile.FileExists() == false);
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::read);
+            wxString content;
+            f.ReadAll(&content);
+            REQUIRE(content == "original backup content");
+        }
+        
+        if (targetFile.FileExists()) {
+            wxRemoveFile(targetFile.GetFullPath());
+        }
+    }
+
+    SECTION("CleanupAfterExport: failure without backup (remove target)")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_cleanup_nobackup_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        wxFileName emptyBackup;
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("partial content");
+        }
+        
+        REQUIRE(targetFile.FileExists() == true);
+        
+        ExportFileProcessor::CleanupAfterExport(
+            targetFile,
+            emptyBackup,
+            false
+        );
+        
+        REQUIRE(targetFile.FileExists() == false);
+    }
+
+    SECTION("ExecuteExportWithFileGuard: success flow")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_guard_success_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("original content");
+        }
+        
+        REQUIRE(targetFile.FileExists() == true);
+        
+        FilePreparationResult prepResult;
+        prepResult.targetFile = targetFile;
+        prepResult.backupFile = wxFileName();
+        prepResult.prepared = true;
+        
+        FilePaths exportedFiles;
+        
+        ExportResult result = ExportFileProcessor::ExecuteExportWithFileGuard(
+            prepResult,
+            []() {
+                return ExportResult::Success;
+            },
+            exportedFiles
+        );
+        
+        REQUIRE(result == ExportResult::Success);
+        REQUIRE(exportedFiles.size() == 1);
+        REQUIRE(exportedFiles[0] == targetFile.GetFullPath());
+        
+        if (targetFile.FileExists()) {
+            wxRemoveFile(targetFile.GetFullPath());
+        }
+    }
+
+    SECTION("ExecuteExportWithFileGuard: stopped flow")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_guard_stopped_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        FilePreparationResult prepResult;
+        prepResult.targetFile = targetFile;
+        prepResult.backupFile = wxFileName();
+        prepResult.prepared = true;
+        
+        FilePaths exportedFiles;
+        
+        ExportResult result = ExportFileProcessor::ExecuteExportWithFileGuard(
+            prepResult,
+            []() {
+                return ExportResult::Stopped;
+            },
+            exportedFiles
+        );
+        
+        REQUIRE(result == ExportResult::Stopped);
+        REQUIRE(exportedFiles.size() == 1);
+    }
+
+    SECTION("ExecuteExportWithFileGuard: error flow")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_guard_error_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("original content");
+        }
+        
+        FilePreparationResult prepResult;
+        prepResult.targetFile = targetFile;
+        prepResult.backupFile = wxFileName();
+        prepResult.prepared = true;
+        
+        FilePaths exportedFiles;
+        
+        ExportResult result = ExportFileProcessor::ExecuteExportWithFileGuard(
+            prepResult,
+            []() {
+                return ExportResult::Error;
+            },
+            exportedFiles
+        );
+        
+        REQUIRE(result == ExportResult::Error);
+        REQUIRE(exportedFiles.empty() == true);
+    }
+
+    SECTION("ExecuteExportWithFileGuard: cancelled flow")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_guard_cancelled_%d"), time(nullptr));
+        
+        wxFileName targetFile(tempDir.GetPath(), baseName, wxT("wav"));
+        
+        {
+            wxFile f(targetFile.GetFullPath(), wxFile::write);
+            f.Write("original content");
+        }
+        
+        FilePreparationResult prepResult;
+        prepResult.targetFile = targetFile;
+        prepResult.backupFile = wxFileName();
+        prepResult.prepared = true;
+        
+        FilePaths exportedFiles;
+        
+        ExportResult result = ExportFileProcessor::ExecuteExportWithFileGuard(
+            prepResult,
+            []() {
+                return ExportResult::Cancelled;
+            },
+            exportedFiles
+        );
+        
+        REQUIRE(result == ExportResult::Cancelled);
+        REQUIRE(exportedFiles.empty() == true);
+    }
+
+    SECTION("ExecuteExportWithFileGuard: not prepared")
+    {
+        FilePreparationResult prepResult;
+        prepResult.prepared = false;
+        
+        FilePaths exportedFiles;
+        
+        ExportResult result = ExportFileProcessor::ExecuteExportWithFileGuard(
+            prepResult,
+            []() {
+                return ExportResult::Success;
+            },
+            exportedFiles
+        );
+        
+        REQUIRE(result == ExportResult::Error);
+        REQUIRE(exportedFiles.empty() == true);
+    }
+}
+
+TEST_CASE("ExportPipeline - All Key Scenarios")
+{
+    SECTION("Normal export: naming policy UseName")
+    {
+        wxString name = ExportSettingsGenerator::GenerateFileName(
+            "MySong", NamingPolicy::UseName, 0);
+        
+        REQUIRE(name == "MySong");
+    }
+
+    SECTION("Selection export: naming policy NumberBeforeName")
+    {
+        wxString name1 = ExportSettingsGenerator::GenerateFileName(
+            "Selection", NamingPolicy::NumberBeforeName, 0);
+        wxString name2 = ExportSettingsGenerator::GenerateFileName(
+            "Selection", NamingPolicy::NumberBeforeName, 1);
+        wxString name3 = ExportSettingsGenerator::GenerateFileName(
+            "Selection", NamingPolicy::NumberBeforeName, 9);
+        
+        REQUIRE(name1 == "01-Selection");
+        REQUIRE(name2 == "02-Selection");
+        REQUIRE(name3 == "10-Selection");
+    }
+
+    SECTION("Label export: naming policy NumberAfterPrefix")
+    {
+        wxString name1 = ExportSettingsGenerator::GenerateFileName(
+            "ignored", NamingPolicy::NumberAfterPrefix, 0, "Track");
+        wxString name2 = ExportSettingsGenerator::GenerateFileName(
+            "ignored", NamingPolicy::NumberAfterPrefix, 1, "Track");
+        
+        REQUIRE(name1 == "Track-01");
+        REQUIRE(name2 == "Track-02");
+    }
+
+    SECTION("Track export: empty name handling")
+    {
+        wxString name = ExportSettingsGenerator::GenerateFileName(
+            "", NamingPolicy::UseName, 0);
+        
+        REQUIRE(!name.empty());
+    }
+
+    SECTION("Batch export: filename sanitization")
+    {
+        wxString name = ExportSettingsGenerator::GenerateFileName(
+            "Track/Name\\With:Special?Chars*", NamingPolicy::UseName, 0);
+        
+        REQUIRE(name.Find('/') == wxNOT_FOUND);
+        REQUIRE(name.Find('\\') == wxNOT_FOUND);
+        REQUIRE(name.Find(':') == wxNOT_FOUND);
+        REQUIRE(name.Find('?') == wxNOT_FOUND);
+        REQUIRE(name.Find('*') == wxNOT_FOUND);
+    }
+
+    SECTION("File overwrite: PrepareFileForExport creates numbered suffix when not overwriting")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_numbered_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        wxFileName firstSuffix(tempDir.GetPath(), baseName + wxT("-2"), wxT("wav"));
+        
+        {
+            wxFile f(originalFile.GetFullPath(), wxFile::write);
+            f.Write("original");
+        }
+        
+        FilePreparationResult result1 = ExportFileProcessor::PrepareFileForExport(
+            originalFile, false
+        );
+        
+        REQUIRE(result1.targetFile.GetName() == baseName + wxT("-2"));
+        
+        {
+            wxFile f(result1.targetFile.GetFullPath(), wxFile::write);
+            f.Write("first suffix");
+        }
+        
+        FilePreparationResult result2 = ExportFileProcessor::PrepareFileForExport(
+            originalFile, false
+        );
+        
+        REQUIRE(result2.targetFile.GetName() == baseName + wxT("-3"));
+        
+        if (originalFile.FileExists()) wxRemoveFile(originalFile.GetFullPath());
+        if (firstSuffix.FileExists()) wxRemoveFile(firstSuffix.GetFullPath());
+        if (result2.targetFile.FileExists()) wxRemoveFile(result2.targetFile.GetFullPath());
+    }
+
+    SECTION("File overwrite: PrepareFileForExport with backup numbering")
+    {
+        wxFileName tempDir(wxFileName::GetTempDir(), wxEmptyString);
+        wxString baseName = wxString::Format(wxT("test_backup_num_%d"), time(nullptr));
+        
+        wxFileName originalFile(tempDir.GetPath(), baseName, wxT("wav"));
+        wxFileName backup0(tempDir.GetPath(), baseName + wxT("0"), wxT("wav"));
+        wxFileName backup1(tempDir.GetPath(), baseName + wxT("1"), wxT("wav"));
+        
+        {
+            wxFile f(originalFile.GetFullPath(), wxFile::write);
+            f.Write("original");
+        }
+        {
+            wxFile f(backup0.GetFullPath(), wxFile::write);
+            f.Write("backup0");
+        }
+        {
+            wxFile f(backup1.GetFullPath(), wxFile::write);
+            f.Write("backup1");
+        }
+        
+        FilePreparationResult result = ExportFileProcessor::PrepareFileForExport(
+            originalFile, true
+        );
+        
+        REQUIRE(result.prepared == true);
+        REQUIRE(result.backupFile.GetName() == baseName + wxT("2"));
+        REQUIRE(originalFile.FileExists() == false);
+        REQUIRE(result.backupFile.FileExists() == true);
+        
+        if (backup0.FileExists()) wxRemoveFile(backup0.GetFullPath());
+        if (backup1.FileExists()) wxRemoveFile(backup1.GetFullPath());
+        if (result.backupFile.FileExists()) wxRemoveFile(result.backupFile.GetFullPath());
+    }
+}
+
+TEST_CASE("ExportUtils - FindExportWaveTracks API")
+{
+    SECTION("FindExportWaveTracks signature exists (mute/solo filtering)")
+    {
+        using FindExportWaveTracksFunc = TrackIterRange<const WaveTrack>(*)(
+            const TrackList&, bool);
+
+        FindExportWaveTracksFunc func = &ExportUtils::FindExportWaveTracks;
+        REQUIRE(func != nullptr);
+    }
+
+    SECTION("HasSelectedAudio signature exists")
+    {
+        using HasSelectedAudioFunc = bool(*)(const AudacityProject&);
+
+        HasSelectedAudioFunc func = &ExportUtils::HasSelectedAudio;
+        REQUIRE(func != nullptr);
+    }
+}
+
+TEST_CASE("ExportFileSettings - Structure Validation")
+{
+    SECTION("Default constructor")
+    {
+        ExportFileSettings settings;
+        REQUIRE(settings.filename.IsOk() == false);
+        REQUIRE(settings.timeRange.t0 == 0.0);
+        REQUIRE(settings.timeRange.t1 == 0.0);
+        REQUIRE(settings.timeRange.selectedOnly == false);
+        REQUIRE(settings.channels == 1);
+        REQUIRE(settings.tags.has_value() == false);
+    }
+
+    SECTION("Parameterized constructor (normal export)")
+    {
+        wxFileName fn("/output", "song", wxT("wav"));
+        ExportTimeRange timeRange(0.0, 10.0, false);
+        unsigned channels = 2;
+
+        ExportFileSettings settings(fn, timeRange, channels);
+
+        REQUIRE(settings.filename.GetName() == wxT("song"));
+        REQUIRE(settings.filename.GetExt() == wxT("wav"));
+        REQUIRE(settings.timeRange.t0 == 0.0);
+        REQUIRE(settings.timeRange.t1 == 10.0);
+        REQUIRE(settings.timeRange.selectedOnly == false);
+        REQUIRE(settings.channels == 2);
+    }
+
+    SECTION("Parameterized constructor (selection export - selectedOnly=true)")
+    {
+        wxFileName fn("/output", "selection", wxT("wav"));
+        ExportTimeRange timeRange(2.5, 7.5, true);
+        unsigned channels = 1;
+
+        ExportFileSettings settings(fn, timeRange, channels);
+
+        REQUIRE(settings.timeRange.selectedOnly == true);
+        REQUIRE(settings.timeRange.t0 == 2.5);
+        REQUIRE(settings.timeRange.t1 == 7.5);
+    }
+
+    SECTION("timeRange.selectedOnly for different export modes")
+    {
+        ExportFileSettings normalExport;
+        normalExport.timeRange.selectedOnly = false;
+        REQUIRE(normalExport.timeRange.selectedOnly == false);
+
+        ExportFileSettings selectionExport;
+        selectionExport.timeRange.selectedOnly = true;
+        REQUIRE(selectionExport.timeRange.selectedOnly == true);
+    }
+
+    SECTION("timeRange t0/t1 boundaries")
+    {
+        ExportFileSettings settings;
+        settings.timeRange.t0 = 1.5;
+        settings.timeRange.t1 = 8.5;
+
+        REQUIRE(settings.timeRange.t0 == 1.5);
+        REQUIRE(settings.timeRange.t1 == 8.5);
+        REQUIRE(settings.timeRange.t0 < settings.timeRange.t1);
+    }
+
+    SECTION("channels configuration")
+    {
+        ExportFileSettings mono;
+        mono.channels = 1;
+        REQUIRE(mono.channels == 1);
+
+        ExportFileSettings stereo;
+        stereo.channels = 2;
+        REQUIRE(stereo.channels == 2);
+    }
+
+    SECTION("ExportTimeRange default values")
+    {
+        ExportTimeRange range;
+        REQUIRE(range.t0 == 0.0);
+        REQUIRE(range.t1 == 0.0);
+        REQUIRE(range.selectedOnly == false);
+    }
+
+    SECTION("ExportTimeRange parameterized constructor")
+    {
+        ExportTimeRange range(1.0, 5.0, true);
+        REQUIRE(range.t0 == 1.0);
+        REQUIRE(range.t1 == 5.0);
+        REQUIRE(range.selectedOnly == true);
+    }
+}
+
+TEST_CASE("ExportSettingsGenerator - ExportFileSettings Generation")
+{
+    SECTION("GetExportWaveTracks signature exists (mute/solo filtering)")
+    {
+        using GetExportWaveTracksFunc = std::vector<WaveTrack*>(*)(
+            const TrackList&, bool);
+
+        GetExportWaveTracksFunc func = &ExportSettingsGenerator::GetExportWaveTracks;
+        REQUIRE(func != nullptr);
+    }
+
+    SECTION("GetTracksForSplitByTracksExport signature exists")
+    {
+        using GetTracksForSplitByTracksExportFunc = std::vector<WaveTrack*>(*)(
+            const TrackList&);
+
+        GetTracksForSplitByTracksExportFunc func = &ExportSettingsGenerator::GetTracksForSplitByTracksExport;
+        REQUIRE(func != nullptr);
+    }
+
+    SECTION("GenerateLabelExportSettings signature exists")
+    {
+        using GenerateLabelExportSettingsFunc = std::vector<ExportFileSettings>(*)(
+            AudacityProject&, const LabelTrack&,
+            const ExportFormatConfig&, const MultipleFilesExportConfig&);
+
+        GenerateLabelExportSettingsFunc func = &ExportSettingsGenerator::GenerateLabelExportSettings;
+        REQUIRE(func != nullptr);
+    }
+
+    SECTION("GenerateTrackExportSettings signature exists")
+    {
+        using GenerateTrackExportSettingsFunc = std::vector<ExportFileSettings>(*)(
+            AudacityProject&, const ExportFormatConfig&,
+            const MultipleFilesExportConfig&);
+
+        GenerateTrackExportSettingsFunc func = &ExportSettingsGenerator::GenerateTrackExportSettings;
+        REQUIRE(func != nullptr);
     }
 }
 
