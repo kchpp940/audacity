@@ -521,8 +521,6 @@ set( SOURCES
 
       # Export
 
-      export/ExportAudioAnalyzer.cpp
-      export/ExportAudioAnalyzer.h
       export/ExportAudioDialog.cpp
       export/ExportAudioDialog.h
       export/ExportFilePanel.cpp
@@ -533,8 +531,6 @@ set( SOURCES
       export/ExportMixerDialog.h
       export/ExportOptionsHandler.cpp
       export/ExportOptionsHandler.h
-      export/ExportPreCheckDialog.cpp
-      export/ExportPreCheckDialog.h
 
       # Import
 

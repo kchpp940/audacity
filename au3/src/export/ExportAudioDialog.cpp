@@ -45,10 +45,6 @@
 #include "ImportExport.h"
 #include "RealtimeEffectList.h"
 #include "WindowAccessible.h"
-#include "ProjectHistory.h"
-
-#include "ExportAudioAnalyzer.h"
-#include "ExportPreCheckDialog.h"
 
 #if wxUSE_ACCESSIBILITY
 #include "WindowAccessible.h"
@@ -107,26 +103,6 @@ BoolSetting ExportAudioSkipSilenceAtBeginning { L"/ExportAudioDialog/SkipSilence
 StringSetting ExportAudioDefaultFormat{ L"/ExportAudioDialog/Format", L"WAV" };
 
 StringSetting ExportAudioDefaultPath{ L"ExportAudioDialog/DefaultPath", L"" };
-
-BoolSetting ExportAudioPreCheckEnabled{ L"/ExportAudioDialog/PreCheckEnabled", true };
-
-ChoiceSetting ExportAudioTargetLoudness{ L"/ExportAudioDialog/TargetLoudness",
-                                          {
-                                              { "-16", XO("-16 LUFS (Streaming)") },
-                                              { "-18", XO("-18 LUFS (Podcast)") },
-                                              { "-23", XO("-23 LUFS (EBU R128)") },
-                                          },
-                                          2 // -23 LUFS
-};
-
-ChoiceSetting ExportAudioTargetPeak{ L"/ExportAudioDialog/TargetPeak",
-                                      {
-                                          { "-0.3", XO("-0.3 dB") },
-                                          { "-1.0", XO("-1.0 dB") },
-                                          { "-3.0", XO("-3.0 dB") },
-                                      },
-                                      1 // -1.0 dB
-};
 
 enum {
     ExportFilePanelID = 10000,//to avoid IDs collision with ExportFilePanel items
@@ -611,114 +587,6 @@ void ExportAudioDialog::OnExport(wxCommandEvent& event)
 
         if (mSkipSilenceAtBeginning->GetValue()) {
             t0 = std::max(t0, exportedTracks.min(&Track::GetStartTime));
-        }
-
-        if (ExportAudioPreCheckEnabled.Read()) {
-            double targetLoudness = -23.0;
-            double targetPeak = -1.0;
-            {
-                wxString loudnessStr;
-                if (ExportAudioTargetLoudness.Read(&loudnessStr)) {
-                    targetLoudness = wxAtof(loudnessStr);
-                }
-                wxString peakStr;
-                if (ExportAudioTargetPeak.Read(&peakStr)) {
-                    targetPeak = wxAtof(peakStr);
-                }
-            }
-
-            ExportAudioAnalyzer analyzer(mProject);
-            auto analysisResult = analyzer.Analyze(t0, t1, selectedOnly);
-            analysisResult.targetLoudnessLUFS = targetLoudness;
-            analysisResult.targetPeakdB = targetPeak;
-
-            ExportPreCheckDialog preCheckDialog(
-                this, mProject, analysisResult, selectedOnly);
-            preCheckDialog.ShowModal();
-
-            auto preCheckResult = preCheckDialog.GetResult();
-            if (preCheckDialog.ShouldSkipPreCheck()) {
-                ExportAudioPreCheckEnabled.Write(false);
-            }
-
-            switch (preCheckResult) {
-            case ExportPreCheckResult::Cancel:
-                return;
-            case ExportPreCheckResult::ReturnToAdjust:
-                return;
-            case ExportPreCheckResult::ApplySuggestedGain: {
-                double gaindB = preCheckDialog.GetSuggestedGain();
-                if (std::abs(gaindB) >= 0.1) {
-                    auto& tracks = TrackList::Get(mProject);
-                    auto exportTracks = tracks.Any<WaveTrack>()
-                        + (selectedOnly ? &Track::IsSelected : &Track::Any)
-                        - &WaveTrack::GetMute;
-
-                    if (!exportTracks.empty()) {
-                        ProjectHistory::Get(mProject).PushState(
-                            XO("Applied suggested gain"),
-                            XO("Apply Gain")
-                        );
-
-                        double gainFactor = DB_TO_LINEAR(gaindB);
-                        constexpr size_t blockSize = 65536;
-
-                        for (auto track : exportTracks) {
-                            double trackT0 = selectedOnly ? t0 : track->GetStartTime();
-                            double trackT1 = selectedOnly ? t1 : track->GetEndTime();
-
-                            for (const auto channel : track->Channels()) {
-                                sampleCount startSample = channel->TimeToLongSamples(trackT0);
-                                sampleCount endSample = channel->TimeToLongSamples(trackT1);
-                                sampleCount totalSamples = endSample - startSample;
-
-                                if (totalSamples <= 0) {
-                                    continue;
-                                }
-
-                                sampleCount samplesProcessed = 0;
-                                std::vector<float> buffer(blockSize);
-
-                                while (samplesProcessed < totalSamples) {
-                                    sampleCount currentSample = startSample + samplesProcessed;
-                                    size_t samplesToRead = std::min(
-                                        blockSize,
-                                        static_cast<size_t>((totalSamples - samplesProcessed).as_size_t())
-                                    );
-
-                                    bool success = channel->GetFloats(
-                                        buffer.data(),
-                                        currentSample,
-                                        samplesToRead,
-                                        FillFormat::fillZero,
-                                        false
-                                    );
-
-                                    if (success) {
-                                        for (size_t i = 0; i < samplesToRead; ++i) {
-                                            buffer[i] = static_cast<float>(buffer[i] * gainFactor);
-                                        }
-
-                                        channel->SetFloats(
-                                            buffer.data(),
-                                            currentSample,
-                                            samplesToRead,
-                                            track->GetSampleFormat()
-                                        );
-                                    }
-
-                                    samplesProcessed += samplesToRead;
-                                }
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-            case ExportPreCheckResult::ContinueExport:
-            default:
-                break;
-            }
         }
 
         builder.SetRange(t0, t1, selectedOnly);
