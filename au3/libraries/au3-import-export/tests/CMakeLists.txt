@@ -12,3 +12,12 @@ add_unit_test(
    LIBRARIES
       au3-import-export
 )
+
+add_unit_test(
+   NAME
+      au3-export-pipeline
+   SOURCES
+      ExportPipelineTests.cpp
+   LIBRARIES
+      au3-import-export
+)
