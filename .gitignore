@@ -273,3 +273,4 @@ CMakeUserPresets.json
 
 # QML language server
 **/.qmlls.ini
+.fake
